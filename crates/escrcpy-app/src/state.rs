@@ -224,6 +224,7 @@ pub enum Message {
     WifiAddrChanged(String),
     ConnectWifi,
     WifiConnectFinished(Result<String, String>),
+    AutoConnectFinished(Vec<String>),
     DisconnectWifi(String),
     EnableTcpip(String),
     TcpipFinished(String, Result<(), String>),
@@ -292,6 +293,10 @@ pub enum Message {
     RefreshApps(String),
     AppsLoaded(String, Result<Vec<AndroidAppInfo>, String>),
     ToggleSelectApp(String),
+    SelectAllApps(bool),
+    BatchUninstallApps(String),
+    BatchForceStopApps(String),
+    BatchExtractApks(String),
     ApkInstallPathChanged(String),
     InstallApk(String),
     ApkOpFinished(String),
@@ -372,6 +377,7 @@ pub enum Message {
     GnirehtetStop(String),
     GnirehtetFinished(String, Result<(), String>),
     GnirehtetToggleFix(bool),
+    GnirehtetClearLogs,
 
     // Automation & Cron
     SelectWorkflow(usize),
@@ -597,6 +603,7 @@ pub struct AppState {
     pub batch_push_remote: String,
 
     pub active_mirrors: HashMap<String, ActiveMirror>,
+    pub auto_mirrored_serials: HashSet<String>,
     pub mirror_event_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<WindowEvent>>>>,
     pub mirror_event_tx: mpsc::UnboundedSender<WindowEvent>,
 
@@ -652,6 +659,7 @@ pub struct AppState {
     pub gnirehtet_manager: Arc<tokio::sync::Mutex<Option<GnirehtetManager>>>,
     pub gnirehtet_active: HashSet<String>,
     pub gnirehtet_logs: Vec<String>,
+    pub gnirehtet_log_rx: Option<tokio::sync::broadcast::Receiver<String>>,
 
     // Automation & Cron
     pub workflows: Vec<Workflow>,
@@ -730,6 +738,7 @@ impl AppState {
         let (copilot_confirm_tx, copilot_confirm_rx) = mpsc::unbounded_channel();
 
         let gnirehtet_mgr = Self::build_gnirehtet_manager(&store.paths, &store.config.common);
+        let gnirehtet_log_rx = gnirehtet_mgr.as_ref().map(|m| m.subscribe_logs());
         let default_wf = Workflow {
             id: "wf-demo".to_string(),
             name: "Quick Health Check".to_string(),
@@ -782,6 +791,7 @@ impl AppState {
             batch_push_local: String::new(),
             batch_push_remote: "/sdcard/Download/".to_string(),
             active_mirrors: HashMap::new(),
+            auto_mirrored_serials: HashSet::new(),
             mirror_event_rx: Arc::new(Mutex::new(Some(mirror_event_rx))),
             mirror_event_tx,
             group_master: None,
@@ -826,6 +836,7 @@ impl AppState {
             gnirehtet_manager: Arc::new(tokio::sync::Mutex::new(gnirehtet_mgr)),
             gnirehtet_active: HashSet::new(),
             gnirehtet_logs: Vec::new(),
+            gnirehtet_log_rx,
             workflows: vec![default_wf],
             active_workflow_idx: 0,
             step_draft_kind: StepDraftKind::Tap,

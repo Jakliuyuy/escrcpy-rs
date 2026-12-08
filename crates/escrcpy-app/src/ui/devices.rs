@@ -109,19 +109,87 @@ fn view_overview<'a>(state: &'a AppState, p: ApplePalette) -> Element<'a, Messag
         }
     }
 
-    scrollable(
-        column![wireless_card, batch_card, devices_col]
-            .spacing(12)
-            .padding(Padding {
-                top: 0.0,
-                right: 4.0,
-                bottom: 24.0,
-                left: 0.0,
-            }),
-    )
+    let mut content_col = column![wireless_card, batch_card, devices_col].spacing(12);
+    if !state.gnirehtet_active.is_empty() || !state.gnirehtet_logs.is_empty() {
+        content_col = content_col.push(view_gnirehtet_card(state, p));
+    }
+
+    scrollable(content_col.padding(Padding {
+        top: 0.0,
+        right: 4.0,
+        bottom: 24.0,
+        left: 0.0,
+    }))
     .height(Length::Fill)
     .style(theme::scrollable_style(p))
     .into()
+}
+
+fn view_gnirehtet_card<'a>(state: &'a AppState, p: ApplePalette) -> Element<'a, Message> {
+    let mut active_row = row![
+        ui::section_header(p, "Gnirehtet Reverse Tethering & VPN Logs"),
+        iced::widget::space::horizontal(),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
+    let mut sorted_active: Vec<_> = state.gnirehtet_active.iter().cloned().collect();
+    sorted_active.sort();
+    for serial in sorted_active {
+        active_row = active_row.push(ui::status_pill(
+            p.green,
+            Color::WHITE,
+            "⇄",
+            &serial,
+        ));
+        active_row = active_row.push(ui::secondary_btn(
+            p,
+            "Stop",
+            Some(Message::GnirehtetStop(serial)),
+        ));
+    }
+    active_row = active_row.push(ui::secondary_btn(
+        p,
+        "Clear Logs",
+        Some(Message::GnirehtetClearLogs),
+    ));
+
+    let mut log_col = column![].spacing(2);
+    if state.gnirehtet_logs.is_empty() {
+        log_col = log_col.push(
+            text("Waiting for Gnirehtet relay / VPN logs...")
+                .font(FONT_MONO)
+                .size(11)
+                .color(p.secondary_label),
+        );
+    } else {
+        for line in state.gnirehtet_logs.iter().rev().take(60).rev() {
+            log_col = log_col.push(
+                text(line)
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.label),
+            );
+        }
+    }
+
+    ui::card(
+        p,
+        column![
+            active_row,
+            ui::sublabel(
+                p,
+                "Note: Accept the Android VPN connection prompt on-device the first time Gnirehtet starts.",
+            ),
+            ui::inset_card(
+                p,
+                scrollable(log_col)
+                    .height(Length::Fixed(120.0))
+                    .style(theme::scrollable_style(p)),
+            ),
+        ]
+        .spacing(8),
+    )
 }
 
 fn view_wireless_card<'a>(state: &'a AppState, p: ApplePalette) -> Element<'a, Message> {
@@ -344,7 +412,7 @@ fn view_device_card<'a>(
 
     let (badge_bg, badge_fg, sym, state_txt) = match dev.state {
         DeviceState::Device => (p.green, Color::WHITE, "✓", state.t("devices.state.device")),
-        DeviceState::Offline => (p.red, Color::WHITE, "✕", state.t("devices.state.offline")),
+        DeviceState::Offline => (p.red, p.on_red, "✕", state.t("devices.state.offline")),
         DeviceState::Unauthorized => (
             p.yellow,
             p.on_yellow,

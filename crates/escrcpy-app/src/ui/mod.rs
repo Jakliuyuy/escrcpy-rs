@@ -131,7 +131,7 @@ pub fn destructive_btn<'a>(
         text(label.into())
             .font(FONT_SEMIBOLD)
             .size(12)
-            .color(Color::WHITE),
+            .color(p.on_red),
     )
     .padding(Padding::from([6, 12]))
     .style(theme::btn_destructive(p));

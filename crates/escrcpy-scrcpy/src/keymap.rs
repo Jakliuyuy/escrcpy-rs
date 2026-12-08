@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 
 use crate::control::ControlChannelHandle;
 use crate::protocol::{
@@ -293,18 +296,32 @@ impl WasdStickState {
     }
 }
 
+struct ActiveGesture {
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
 /// Runtime dispatcher translating key/mouse events through [`KeymapProfile`] and
 /// [`PointerAllocator`] into `scrcpy-server` control messages.
 pub struct KeymapRuntime {
     profile: KeymapProfile,
-    allocator: PointerAllocator,
+    allocator: Arc<Mutex<PointerAllocator>>,
     screen_w: u16,
     screen_h: u16,
     channel: ControlChannelHandle,
-    held_positions: HashMap<TouchSlotKey, (i32, i32)>,
+    held_positions: Arc<Mutex<HashMap<TouchSlotKey, (i32, i32)>>>,
+    active_gestures: Vec<ActiveGesture>,
     joystick: Option<(u32, u32, u32, u32, WasdStickState)>,
     camera_look_active: bool,
     camera_pos: (f32, f32),
+}
+
+impl Drop for KeymapRuntime {
+    fn drop(&mut self) {
+        for gesture in &self.active_gestures {
+            gesture.cancel.cancel();
+        }
+    }
 }
 
 impl KeymapRuntime {
@@ -336,11 +353,12 @@ impl KeymapRuntime {
 
         Self {
             profile,
-            allocator: PointerAllocator::new(),
+            allocator: Arc::new(Mutex::new(PointerAllocator::new())),
             screen_w: screen_w.max(1),
             screen_h: screen_h.max(1),
             channel,
-            held_positions: HashMap::new(),
+            held_positions: Arc::new(Mutex::new(HashMap::new())),
+            active_gestures: Vec::new(),
             joystick,
             camera_look_active: false,
             camera_pos: (0.5, 0.5),
@@ -352,12 +370,18 @@ impl KeymapRuntime {
         self.screen_h = height.max(1);
     }
 
-    pub fn allocator(&self) -> &PointerAllocator {
-        &self.allocator
+    pub fn allocator(&self) -> MutexGuard<'_, PointerAllocator> {
+        self.allocator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn is_camera_look_active(&self) -> bool {
         self.camera_look_active
+    }
+
+    fn prune_finished_gestures(&mut self) {
+        self.active_gestures.retain(|g| !g.handle.is_finished());
     }
 
     fn norm_to_px(&self, nx: f32, ny: f32) -> (i32, i32) {
@@ -368,7 +392,30 @@ impl KeymapRuntime {
         (x.clamp(0, w - 1), y.clamp(0, h - 1))
     }
 
-    async fn send_touch(&self, action: u8, pointer_id: i64, x: i32, y: i32, pressure: f32) -> Result<()> {
+    fn insert_held_pos(&self, key: TouchSlotKey, pos: (i32, i32)) {
+        let mut map = self
+            .held_positions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(key, pos);
+    }
+
+    fn remove_held_pos(&self, key: &TouchSlotKey) -> Option<(i32, i32)> {
+        let mut map = self
+            .held_positions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(key)
+    }
+
+    async fn send_touch(
+        &self,
+        action: u8,
+        pointer_id: i64,
+        x: i32,
+        y: i32,
+        pressure: f32,
+    ) -> Result<()> {
         self.channel
             .send(ControlMessage::InjectTouchEvent {
                 action,
@@ -386,6 +433,8 @@ impl KeymapRuntime {
 
     /// Processes a key-down event against the active [`KeymapProfile`].
     pub async fn on_key_down(&mut self, key_code: u32) -> Result<bool> {
+        self.prune_finished_gestures();
+
         if let Some((up, down, left, right, stick)) = &mut self.joystick {
             if key_code == *up {
                 stick.up = true;
@@ -412,12 +461,16 @@ impl KeymapRuntime {
                     key_code: kc, x, y, ..
                 } if kc == key_code => {
                     let slot_key = TouchSlotKey::Key(kc);
-                    if self.allocator.get(&slot_key).is_some() {
-                        return Ok(true);
-                    }
-                    if let Some(pid) = self.allocator.press(slot_key.clone()) {
+                    let pid = {
+                        let mut alloc = self.allocator();
+                        if alloc.get(&slot_key).is_some() {
+                            return Ok(true);
+                        }
+                        alloc.press(slot_key.clone())
+                    };
+                    if let Some(pid) = pid {
                         let (px, py) = self.norm_to_px(x, y);
-                        self.held_positions.insert(slot_key, (px, py));
+                        self.insert_held_pos(slot_key, (px, py));
                         self.send_touch(AMOTION_EVENT_ACTION_DOWN, pid, px, py, 1.0)
                             .await?;
                     }
@@ -429,20 +482,24 @@ impl KeymapRuntime {
                     self.camera_look_active = !self.camera_look_active;
                     if self.camera_look_active {
                         self.camera_pos = (cx, cy);
-                        if let Some(pid) = self.allocator.press(TouchSlotKey::CameraLook) {
+                        let pid = self.allocator().press(TouchSlotKey::CameraLook);
+                        if let Some(pid) = pid {
                             let (px, py) = self.norm_to_px(cx, cy);
-                            self.held_positions
-                                .insert(TouchSlotKey::CameraLook, (px, py));
+                            self.insert_held_pos(TouchSlotKey::CameraLook, (px, py));
                             self.send_touch(AMOTION_EVENT_ACTION_DOWN, pid, px, py, 1.0)
                                 .await?;
                         }
-                    } else if let Some(pid) = self.allocator.release(&TouchSlotKey::CameraLook) {
-                        let (px, py) = self
-                            .held_positions
-                            .remove(&TouchSlotKey::CameraLook)
-                            .unwrap_or_else(|| self.norm_to_px(self.camera_pos.0, self.camera_pos.1));
-                        self.send_touch(AMOTION_EVENT_ACTION_UP, pid, px, py, 0.0)
-                            .await?;
+                    } else {
+                        let pid = self.allocator().release(&TouchSlotKey::CameraLook);
+                        if let Some(pid) = pid {
+                            let (px, py) = self
+                                .remove_held_pos(&TouchSlotKey::CameraLook)
+                                .unwrap_or_else(|| {
+                                    self.norm_to_px(self.camera_pos.0, self.camera_pos.1)
+                                });
+                            self.send_touch(AMOTION_EVENT_ACTION_UP, pid, px, py, 0.0)
+                                .await?;
+                        }
                     }
                     return Ok(true);
                 }
@@ -494,8 +551,9 @@ impl KeymapRuntime {
         }
 
         let slot_key = TouchSlotKey::Key(key_code);
-        if let Some(pid) = self.allocator.release(&slot_key) {
-            let (px, py) = self.held_positions.remove(&slot_key).unwrap_or((0, 0));
+        let pid = self.allocator().release(&slot_key);
+        if let Some(pid) = pid {
+            let (px, py) = self.remove_held_pos(&slot_key).unwrap_or((0, 0));
             self.send_touch(AMOTION_EVENT_ACTION_UP, pid, px, py, 0.0)
                 .await?;
             return Ok(true);
@@ -520,7 +578,7 @@ impl KeymapRuntime {
             return Ok(false);
         };
 
-        let Some(pid) = self.allocator.get(&TouchSlotKey::CameraLook) else {
+        let Some(pid) = self.allocator().get(&TouchSlotKey::CameraLook) else {
             return Ok(false);
         };
 
@@ -536,8 +594,7 @@ impl KeymapRuntime {
                 .await?;
             self.camera_pos = (cx, cy);
             let (new_px, new_py) = self.norm_to_px(cx, cy);
-            self.held_positions
-                .insert(TouchSlotKey::CameraLook, (new_px, new_py));
+            self.insert_held_pos(TouchSlotKey::CameraLook, (new_px, new_py));
             self.send_touch(AMOTION_EVENT_ACTION_DOWN, pid, new_px, new_py, 1.0)
                 .await?;
             return Ok(true);
@@ -545,8 +602,7 @@ impl KeymapRuntime {
 
         self.camera_pos = (next_x, next_y);
         let (px, py) = self.norm_to_px(next_x, next_y);
-        self.held_positions
-            .insert(TouchSlotKey::CameraLook, (px, py));
+        self.insert_held_pos(TouchSlotKey::CameraLook, (px, py));
         self.send_touch(AMOTION_EVENT_ACTION_MOVE, pid, px, py, 1.0)
             .await?;
         Ok(true)
@@ -564,22 +620,25 @@ impl KeymapRuntime {
         let (px, py) = self.norm_to_px(nx, ny);
         match action {
             AMOTION_EVENT_ACTION_DOWN => {
-                if let Some(pid) = self.allocator.press(TouchSlotKey::Joystick) {
-                    self.held_positions.insert(TouchSlotKey::Joystick, (px, py));
+                let pid = self.allocator().press(TouchSlotKey::Joystick);
+                if let Some(pid) = pid {
+                    self.insert_held_pos(TouchSlotKey::Joystick, (px, py));
                     self.send_touch(AMOTION_EVENT_ACTION_DOWN, pid, px, py, 1.0)
                         .await?;
                 }
             }
             AMOTION_EVENT_ACTION_MOVE => {
-                if let Some(pid) = self.allocator.get(&TouchSlotKey::Joystick) {
-                    self.held_positions.insert(TouchSlotKey::Joystick, (px, py));
+                let pid = self.allocator().get(&TouchSlotKey::Joystick);
+                if let Some(pid) = pid {
+                    self.insert_held_pos(TouchSlotKey::Joystick, (px, py));
                     self.send_touch(AMOTION_EVENT_ACTION_MOVE, pid, px, py, 1.0)
                         .await?;
                 }
             }
             AMOTION_EVENT_ACTION_UP => {
-                if let Some(pid) = self.allocator.release(&TouchSlotKey::Joystick) {
-                    self.held_positions.remove(&TouchSlotKey::Joystick);
+                let pid = self.allocator().release(&TouchSlotKey::Joystick);
+                if let Some(pid) = pid {
+                    self.remove_held_pos(&TouchSlotKey::Joystick);
                     self.send_touch(AMOTION_EVENT_ACTION_UP, pid, px, py, 0.0)
                         .await?;
                 }
@@ -589,7 +648,7 @@ impl KeymapRuntime {
         Ok(())
     }
 
-    /// Emits `ACTION_UP` for every currently held pointer slot (called on HUD deactivate/exit).
+    /// Cancels all in-flight swipe/macro tasks and emits `ACTION_UP` for every held pointer slot.
     pub async fn release_all(&mut self) -> Result<()> {
         self.camera_look_active = false;
         if let Some((_, _, _, _, stick)) = &mut self.joystick {
@@ -601,12 +660,25 @@ impl KeymapRuntime {
             stick.cur_dx = 0.0;
             stick.cur_dy = 0.0;
         }
-        let released = self.allocator.release_all();
+
+        let gestures = std::mem::take(&mut self.active_gestures);
+        for g in &gestures {
+            g.cancel.cancel();
+        }
+
+        let released = {
+            let mut alloc = self.allocator();
+            alloc.release_all()
+        };
         for (key, pid) in released {
-            let (px, py) = self.held_positions.remove(&key).unwrap_or((0, 0));
+            let (px, py) = self.remove_held_pos(&key).unwrap_or((0, 0));
             let _ = self
                 .send_touch(AMOTION_EVENT_ACTION_UP, pid, px, py, 0.0)
                 .await;
+        }
+
+        for g in gestures {
+            let _ = g.handle.await;
         }
         Ok(())
     }
@@ -620,35 +692,125 @@ impl KeymapRuntime {
         y2: f32,
         duration_ms: u64,
     ) {
-        let Some(pid) = self.allocator.press(slot_key.clone()) else {
-            return;
+        let pid = {
+            let mut alloc = self.allocator();
+            if alloc.get(&slot_key).is_some() {
+                return;
+            }
+            let Some(pid) = alloc.press(slot_key.clone()) else {
+                return;
+            };
+            pid
         };
+
+        let p1 = self.norm_to_px(x1, y1);
+        let p2 = self.norm_to_px(x2, y2);
+        self.insert_held_pos(slot_key.clone(), p1);
+
         let channel = self.channel.clone();
         let screen_w = self.screen_w;
         let screen_h = self.screen_h;
-        let p1 = self.norm_to_px(x1, y1);
-        let p2 = self.norm_to_px(x2, y2);
-        self.allocator.release(&slot_key);
-        tokio::spawn(async move {
-            let _ = execute_swipe(&channel, pid, screen_w, screen_h, p1, p2, duration_ms).await;
+        let allocator = Arc::clone(&self.allocator);
+        let held_positions = Arc::clone(&self.held_positions);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            let finished_normally = execute_swipe_cancellable(
+                &channel,
+                pid,
+                screen_w,
+                screen_h,
+                p1,
+                p2,
+                duration_ms,
+                &task_cancel,
+                &held_positions,
+                &slot_key,
+            )
+            .await;
+
+            // Atomically claim slot release: whichever path (normal finish vs release_all)
+            // removes the slot from `allocator` owns sending `ACTION_UP`.
+            let owned_pid = {
+                let mut alloc = allocator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                alloc.release(&slot_key)
+            };
+            if let Some(up_pid) = owned_pid {
+                let (up_x, up_y) = {
+                    let mut map = held_positions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    map.remove(&slot_key).unwrap_or(if finished_normally { p2 } else { p1 })
+                };
+                let up_pos = if finished_normally { p2 } else { (up_x, up_y) };
+                let _ = channel
+                    .send(ControlMessage::InjectTouchEvent {
+                        action: AMOTION_EVENT_ACTION_UP,
+                        pointer_id: up_pid,
+                        x: up_pos.0,
+                        y: up_pos.1,
+                        screen_w,
+                        screen_h,
+                        pressure: 0.0,
+                        action_button: 0,
+                        buttons: 0,
+                    })
+                    .await;
+            } else {
+                let mut map = held_positions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                map.remove(&slot_key);
+            }
         });
+
+        self.active_gestures.push(ActiveGesture { cancel, handle });
     }
 
     fn spawn_macro(&mut self, id: String, ops: Vec<MacroOp>) {
-        let Some(pid) = self.allocator.press(TouchSlotKey::Macro(id.clone())) else {
-            return;
+        let slot_key = TouchSlotKey::Macro(id);
+        let pid = {
+            let mut alloc = self.allocator();
+            if alloc.get(&slot_key).is_some() {
+                return;
+            }
+            let Some(pid) = alloc.press(slot_key.clone()) else {
+                return;
+            };
+            pid
         };
-        self.allocator.release(&TouchSlotKey::Macro(id));
+
+        self.insert_held_pos(slot_key.clone(), (0, 0));
+
         let channel = self.channel.clone();
         let screen_w = self.screen_w;
         let screen_h = self.screen_h;
-        tokio::spawn(async move {
-            for op in ops {
+        let allocator = Arc::clone(&self.allocator);
+        let held_positions = Arc::clone(&self.held_positions);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut pointer_is_down = false;
+
+            'ops: for op in ops {
+                if task_cancel.is_cancelled() {
+                    break 'ops;
+                }
                 match op {
                     MacroOp::Tap { x, y, hold_ms } => {
                         let px = ((x.clamp(0.0, 1.0)) * f32::from(screen_w - 1)).round() as i32;
                         let py = ((y.clamp(0.0, 1.0)) * f32::from(screen_h - 1)).round() as i32;
-                        let _ = channel
+                        {
+                            let mut map = held_positions
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            map.insert(slot_key.clone(), (px, py));
+                        }
+                        if channel
                             .send(ControlMessage::InjectTouchEvent {
                                 action: AMOTION_EVENT_ACTION_DOWN,
                                 pointer_id: pid,
@@ -660,9 +822,20 @@ impl KeymapRuntime {
                                 action_button: 0,
                                 buttons: 0,
                             })
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            break 'ops;
+                        }
+                        pointer_is_down = true;
                         if hold_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                            tokio::select! {
+                                _ = task_cancel.cancelled() => break 'ops,
+                                _ = tokio::time::sleep(Duration::from_millis(hold_ms)) => {}
+                            }
+                        }
+                        if task_cancel.is_cancelled() {
+                            break 'ops;
                         }
                         let _ = channel
                             .send(ControlMessage::InjectTouchEvent {
@@ -677,6 +850,7 @@ impl KeymapRuntime {
                                 buttons: 0,
                             })
                             .await;
+                        pointer_is_down = false;
                     }
                     MacroOp::Swipe {
                         x1,
@@ -693,7 +867,8 @@ impl KeymapRuntime {
                             ((x2.clamp(0.0, 1.0)) * f32::from(screen_w - 1)).round() as i32,
                             ((y2.clamp(0.0, 1.0)) * f32::from(screen_h - 1)).round() as i32,
                         );
-                        let _ = execute_swipe(
+                        pointer_is_down = true;
+                        let finished = execute_swipe_cancellable(
                             &channel,
                             pid,
                             screen_w,
@@ -701,11 +876,36 @@ impl KeymapRuntime {
                             p1,
                             p2,
                             duration_ms,
+                            &task_cancel,
+                            &held_positions,
+                            &slot_key,
                         )
                         .await;
+                        if !finished || task_cancel.is_cancelled() {
+                            break 'ops;
+                        }
+                        let _ = channel
+                            .send(ControlMessage::InjectTouchEvent {
+                                action: AMOTION_EVENT_ACTION_UP,
+                                pointer_id: pid,
+                                x: p2.0,
+                                y: p2.1,
+                                screen_w,
+                                screen_h,
+                                pressure: 0.0,
+                                action_button: 0,
+                                buttons: 0,
+                            })
+                            .await;
+                        pointer_is_down = false;
                     }
                     MacroOp::WaitMs(ms) => {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        if ms > 0 {
+                            tokio::select! {
+                                _ = task_cancel.cancelled() => break 'ops,
+                                _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                            }
+                        }
                     }
                     MacroOp::Keycode { keycode, meta } => {
                         let _ = channel
@@ -727,11 +927,44 @@ impl KeymapRuntime {
                     }
                 }
             }
+
+            let owned_pid = {
+                let mut alloc = allocator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                alloc.release(&slot_key)
+            };
+            let last_pos = {
+                let mut map = held_positions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                map.remove(&slot_key).unwrap_or((0, 0))
+            };
+            if let Some(up_pid) = owned_pid
+                && pointer_is_down
+            {
+                let _ = channel
+                    .send(ControlMessage::InjectTouchEvent {
+                        action: AMOTION_EVENT_ACTION_UP,
+                        pointer_id: up_pid,
+                        x: last_pos.0,
+                        y: last_pos.1,
+                        screen_w,
+                        screen_h,
+                        pressure: 0.0,
+                        action_button: 0,
+                        buttons: 0,
+                    })
+                    .await;
+            }
         });
+
+        self.active_gestures.push(ActiveGesture { cancel, handle });
     }
 }
 
-async fn execute_swipe(
+#[allow(clippy::too_many_arguments)]
+async fn execute_swipe_cancellable(
     channel: &ControlChannelHandle,
     pointer_id: i64,
     screen_w: u16,
@@ -739,13 +972,27 @@ async fn execute_swipe(
     p1: (i32, i32),
     p2: (i32, i32),
     duration_ms: u64,
-) -> Result<()> {
+    cancel: &CancellationToken,
+    held_positions: &Arc<Mutex<HashMap<TouchSlotKey, (i32, i32)>>>,
+    slot_key: &TouchSlotKey,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+
     let steps = (duration_ms / 16).clamp(2, 60) as usize;
     let step_delay = Duration::from_millis((duration_ms / steps as u64).max(1));
     let mut ticker = tokio::time::interval(step_delay);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    channel
+    {
+        let mut map = held_positions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(slot_key.clone(), p1);
+    }
+
+    if channel
         .send(ControlMessage::InjectTouchEvent {
             action: AMOTION_EVENT_ACTION_DOWN,
             pointer_id,
@@ -757,14 +1004,27 @@ async fn execute_swipe(
             action_button: 0,
             buttons: 0,
         })
-        .await?;
+        .await
+        .is_err()
+    {
+        return false;
+    }
 
     for i in 1..steps {
-        ticker.tick().await;
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            _ = ticker.tick() => {}
+        }
         let t = i as f32 / steps as f32;
         let x = (p1.0 as f32 + (p2.0 - p1.0) as f32 * t).round() as i32;
         let y = (p1.1 as f32 + (p2.1 - p1.1) as f32 * t).round() as i32;
-        channel
+        {
+            let mut map = held_positions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.insert(slot_key.clone(), (x, y));
+        }
+        if channel
             .send(ControlMessage::InjectTouchEvent {
                 action: AMOTION_EVENT_ACTION_MOVE,
                 pointer_id,
@@ -776,21 +1036,15 @@ async fn execute_swipe(
                 action_button: 0,
                 buttons: 0,
             })
-            .await?;
+            .await
+            .is_err()
+        {
+            return false;
+        }
     }
 
-    ticker.tick().await;
-    channel
-        .send(ControlMessage::InjectTouchEvent {
-            action: AMOTION_EVENT_ACTION_UP,
-            pointer_id,
-            x: p2.0,
-            y: p2.1,
-            screen_w,
-            screen_h,
-            pressure: 0.0,
-            action_button: 0,
-            buttons: 0,
-        })
-        .await
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        _ = ticker.tick() => true,
+    }
 }

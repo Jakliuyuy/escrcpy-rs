@@ -607,6 +607,266 @@ async fn keymap_profile_json_roundtrip_and_runtime_release_all() {
     handle.close().await.unwrap();
 }
 
+fn parse_touch_frames(bytes: &[u8]) -> Vec<(u8, i64, i32, i32)> {
+    let (chunks, remainder) = bytes.as_chunks::<32>();
+    assert!(remainder.is_empty(), "expected 32-byte InjectTouchEvent packets");
+    chunks
+        .iter()
+        .map(|pkt| {
+            assert_eq!(pkt[0], 2, "expected InjectTouchEvent type=2");
+            let action = pkt[1];
+            let pointer_id = i64::from_be_bytes(pkt[2..10].try_into().unwrap());
+            let x = i32::from_be_bytes(pkt[10..14].try_into().unwrap());
+            let y = i32::from_be_bytes(pkt[14..18].try_into().unwrap());
+            (action, pointer_id, x, y)
+        })
+        .collect()
+}
+
+async fn drain_available_bytes(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>, wait_ms: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining.min(Duration::from_millis(25)), rx.recv()).await {
+            Ok(Some(chunk)) => out.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) => {
+                if !out.is_empty() {
+                    // Wait one short window to coalesce in-flight packets, then break on quiet
+                    if let Ok(Some(chunk)) =
+                        tokio::time::timeout(Duration::from_millis(20), rx.recv()).await
+                    {
+                        out.extend_from_slice(&chunk);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn keymap_swipe_and_concurrent_tap_use_distinct_pointer_ids() {
+    let profile = KeymapProfile {
+        name: "SwipeVsTap".into(),
+        nodes: vec![
+            KeymapNode::Swipe {
+                id: "dash".into(),
+                key_code: 70, // F
+                x1: 0.2,
+                y1: 0.5,
+                x2: 0.8,
+                y2: 0.5,
+                duration_ms: 100,
+            },
+            KeymapNode::Tap {
+                id: "fire".into(),
+                key_code: 32, // Space
+                label: "Space".into(),
+                x: 0.9,
+                y: 0.9,
+            },
+        ],
+    };
+
+    let (addr, mut rx, _server) = spawn_mock_scrcpy_server("MockPhone", 0).await;
+    let handle = ControlChannel::connect_tcp_handshake("mock-swipe-tap", addr)
+        .await
+        .unwrap();
+
+    let mut rt = KeymapRuntime::new(profile, 1080, 1920, handle.clone());
+
+    // Trigger Swipe (pid=100), then immediately Tap (must get pid=101, NOT 100!)
+    assert!(rt.on_key_down(70).await.unwrap());
+    assert_eq!(rt.allocator().active_count(), 1);
+    assert!(rt.on_key_down(32).await.unwrap());
+    assert_eq!(rt.allocator().active_count(), 2);
+
+    // Release Tap while Swipe is still running, wait for Swipe to finish cleanly
+    assert!(rt.on_key_up(32).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(rt.allocator().active_count(), 0);
+
+    let raw = drain_available_bytes(&mut rx, 300).await;
+    let frames = parse_touch_frames(&raw);
+
+    let swipe_downs: Vec<_> = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_DOWN && *pid == 100)
+        .collect();
+    let swipe_ups: Vec<_> = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_UP && *pid == 100)
+        .collect();
+    let tap_downs: Vec<_> = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_DOWN && *pid == 101)
+        .collect();
+    let tap_ups: Vec<_> = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_UP && *pid == 101)
+        .collect();
+
+    assert_eq!(swipe_downs.len(), 1, "expected 1 swipe DOWN on pid 100: {frames:?}");
+    assert_eq!(swipe_ups.len(), 1, "expected 1 swipe UP on pid 100: {frames:?}");
+    assert_eq!(tap_downs.len(), 1, "expected 1 tap DOWN on pid 101: {frames:?}");
+    assert_eq!(tap_ups.len(), 1, "expected 1 tap UP on pid 101: {frames:?}");
+
+    handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn keymap_macro_holds_slot_across_ops_without_colliding_with_tap() {
+    let profile = KeymapProfile {
+        name: "MacroVsTap".into(),
+        nodes: vec![
+            KeymapNode::Macro {
+                id: "combo".into(),
+                key_code: 81, // Q
+                ops: vec![
+                    MacroOp::Tap {
+                        x: 0.3,
+                        y: 0.3,
+                        hold_ms: 40,
+                    },
+                    MacroOp::WaitMs(40),
+                    MacroOp::Swipe {
+                        x1: 0.3,
+                        y1: 0.4,
+                        x2: 0.6,
+                        y2: 0.4,
+                        duration_ms: 50,
+                    },
+                ],
+            },
+            KeymapNode::Tap {
+                id: "fire".into(),
+                key_code: 32,
+                label: "Space".into(),
+                x: 0.9,
+                y: 0.9,
+            },
+        ],
+    };
+
+    let (addr, mut rx, _server) = spawn_mock_scrcpy_server("MockPhone", 0).await;
+    let handle = ControlChannel::connect_tcp_handshake("mock-macro-tap", addr)
+        .await
+        .unwrap();
+
+    let mut rt = KeymapRuntime::new(profile, 1080, 1920, handle.clone());
+
+    assert!(rt.on_key_down(81).await.unwrap());
+    assert_eq!(rt.allocator().active_count(), 1);
+    assert!(rt.on_key_down(32).await.unwrap());
+    assert_eq!(rt.allocator().active_count(), 2);
+    assert!(rt.on_key_up(32).await.unwrap());
+
+    // Wait for full macro completion
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(rt.allocator().active_count(), 0);
+
+    let raw = drain_available_bytes(&mut rx, 300).await;
+    let frames = parse_touch_frames(&raw);
+
+    let macro_downs = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_DOWN && *pid == 100)
+        .count();
+    let macro_ups = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_UP && *pid == 100)
+        .count();
+    let tap_downs = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_DOWN && *pid == 101)
+        .count();
+    let tap_ups = frames
+        .iter()
+        .filter(|(a, pid, _, _)| *a == AMOTION_EVENT_ACTION_UP && *pid == 101)
+        .count();
+
+    assert_eq!(macro_downs, 2, "macro Tap + Swipe should emit 2 DOWNs on pid 100");
+    assert_eq!(macro_ups, 2, "macro Tap + Swipe should emit 2 UPs on pid 100");
+    assert_eq!(tap_downs, 1, "concurrent Tap should use distinct pid 101");
+    assert_eq!(tap_ups, 1, "concurrent Tap should release distinct pid 101");
+
+    handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn keymap_release_all_cancels_in_flight_swipe_and_macro_with_action_up() {
+    let profile = KeymapProfile {
+        name: "MidCancel".into(),
+        nodes: vec![
+            KeymapNode::Swipe {
+                id: "long_swipe".into(),
+                key_code: 70,
+                x1: 0.1,
+                y1: 0.2,
+                x2: 0.9,
+                y2: 0.8,
+                duration_ms: 600,
+            },
+            KeymapNode::Macro {
+                id: "long_macro".into(),
+                key_code: 81,
+                ops: vec![MacroOp::Tap {
+                    x: 0.5,
+                    y: 0.5,
+                    hold_ms: 600,
+                }],
+            },
+        ],
+    };
+
+    let (addr, mut rx, _server) = spawn_mock_scrcpy_server("MockPhone", 0).await;
+    let handle = ControlChannel::connect_tcp_handshake("mock-cancel", addr)
+        .await
+        .unwrap();
+
+    let mut rt = KeymapRuntime::new(profile, 1080, 1920, handle.clone());
+
+    assert!(rt.on_key_down(70).await.unwrap());
+    assert!(rt.on_key_down(81).await.unwrap());
+    assert_eq!(rt.allocator().active_count(), 2);
+
+    // Let both tasks emit their initial ACTION_DOWN / early MOVE frames
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Cancel mid-flight via release_all()
+    rt.release_all().await.unwrap();
+    assert_eq!(rt.allocator().active_count(), 0);
+
+    let raw_at_release = drain_available_bytes(&mut rx, 150).await;
+    let frames = parse_touch_frames(&raw_at_release);
+
+    for pid in [100i64, 101i64] {
+        let downs = frames
+            .iter()
+            .filter(|(a, p, _, _)| *a == AMOTION_EVENT_ACTION_DOWN && *p == pid)
+            .count();
+        let ups = frames
+            .iter()
+            .filter(|(a, p, _, _)| *a == AMOTION_EVENT_ACTION_UP && *p == pid)
+            .count();
+        assert_eq!(downs, 1, "expected 1 DOWN for pid {pid}: {frames:?}");
+        assert_eq!(ups, 1, "expected exactly 1 ACTION_UP on release_all for pid {pid}: {frames:?}");
+    }
+
+    // Ensure no orphaned frames arrive after release_all() completes
+    let late = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await;
+    assert!(
+        late.is_err(),
+        "expected zero frames after release_all(), got {late:?}"
+    );
+
+    handle.close().await.unwrap();
+}
+
 #[test]
 fn group_controller_normalized_coordinate_scaling_and_rotations() {
     // Portrait 720x1280 -> 1080x1920 (rotation 0)

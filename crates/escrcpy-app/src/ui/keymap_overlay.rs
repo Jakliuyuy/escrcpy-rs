@@ -33,7 +33,7 @@ pub fn view<'a>(
         let badge = container(
             container(
                 row![
-                    text("PLAY MODE (Click-through active)")
+                    text("Play mode (click-through active)")
                         .font(FONT_SEMIBOLD)
                         .size(11)
                         .color(Color::WHITE),

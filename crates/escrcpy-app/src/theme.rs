@@ -82,6 +82,7 @@ pub struct ApplePalette {
     pub accent: Color,
     pub on_accent: Color,
     pub red: Color,
+    pub on_red: Color,
     pub green: Color,
     pub orange: Color,
     pub yellow: Color,
@@ -126,6 +127,7 @@ impl ApplePalette {
                 accent: hex(0x0088FF),
                 on_accent: hex(0xFFFFFF),
                 red: hex(0xFF383C),
+                on_red: hex(0xFFFFFF),
                 green: hex(0x34C759),
                 orange: hex(0xFF8D28),
                 yellow: hex(0xFFCC00),
@@ -158,6 +160,7 @@ impl ApplePalette {
                 accent: hex(0x1E6EF4),
                 on_accent: hex(0xFFFFFF),
                 red: hex(0xE9152D),
+                on_red: hex(0xFFFFFF),
                 green: hex(0x008932),
                 orange: hex(0xC55300),
                 yellow: hex(0xA16A00),
@@ -190,6 +193,7 @@ impl ApplePalette {
                 accent: hex(0x0091FF),
                 on_accent: hex(0xFFFFFF),
                 red: hex(0xFF4245),
+                on_red: hex(0xFFFFFF),
                 green: hex(0x30D158),
                 orange: hex(0xFF9230),
                 yellow: hex(0xFFD600),
@@ -222,6 +226,7 @@ impl ApplePalette {
                 accent: hex(0x5CB8FF),
                 on_accent: hex(0x000000),
                 red: hex(0xFF6165),
+                on_red: hex(0x000000),
                 green: hex(0x4AD968),
                 orange: hex(0xFFA056),
                 yellow: hex(0xFEDF43),
@@ -468,7 +473,7 @@ pub fn btn_destructive(p: ApplePalette) -> impl Fn(&Theme, button::Status) -> bu
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: hex(0xFFFFFF),
+            text_color: p.on_red,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,

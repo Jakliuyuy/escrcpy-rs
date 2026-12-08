@@ -8,7 +8,8 @@ use escrcpy_app::app;
 use escrcpy_app::glass::{LIQUID_GLASS_WGSL, LiquidGlassSpec, LiquidGlassUniforms};
 use escrcpy_app::layout_math::{
     TERMINAL_MAX_LINES, TerminalBuffer, add_swipe_node, add_tap_node, clamp_window_bounds,
-    compute_auto_grid, default_keymap_profile, move_keymap_node, vk_display_name,
+    compute_auto_grid, default_keymap_profile, move_keymap_node, select_work_area_for_bounds,
+    vk_display_name,
 };
 use escrcpy_app::state::{
     AppState, Message, NavTab, PrefsScope, ScrcpyPatch, StepDraftKind,
@@ -87,6 +88,7 @@ fn theme_contrast_and_accessibility_fallbacks() {
         let primary_ground = wcag_contrast_ratio(p.label, p.grouped_ground);
         let secondary_card = wcag_contrast_ratio(p.secondary_label, p.card_surface);
         let accent_btn = wcag_contrast_ratio(p.on_accent, p.accent);
+        let red_btn = wcag_contrast_ratio(p.on_red, p.red);
 
         assert!(
             primary_card >= 7.0,
@@ -104,6 +106,17 @@ fn theme_contrast_and_accessibility_fallbacks() {
             accent_btn >= 3.0,
             "on_accent/accent ratio {accent_btn} < 3.0 for ({is_dark}, {increase_contrast})"
         );
+        assert!(
+            red_btn >= 3.0,
+            "on_red/red ratio {red_btn} < 3.0 for ({is_dark}, {increase_contrast})"
+        );
+        if is_dark && increase_contrast {
+            assert_eq!(p.on_red, Color::BLACK);
+            assert!(
+                red_btn >= 4.5,
+                "dark increase_contrast on_red/red ratio {red_btn} < 4.5"
+            );
+        }
     }
 
     // Reduce Transparency & Reduce Motion shader uniform fallbacks
@@ -226,6 +239,57 @@ fn grid_layout_auto_arrange_preserves_aspect_and_work_area() {
     );
     assert_eq!(clamped.x, 1520);
     assert_eq!(clamped.y, 440);
+}
+
+#[test]
+fn tiny_monitor_grid_and_multimonitor_work_area_selection() {
+    // 1. Multi-monitor FloatingBar work area selection (negative secondary monitor)
+    let primary = WindowBounds::new(0, 0, 1920, 1040);
+    let secondary = WindowBounds::new(-1920, 0, 1920, 1040);
+    let areas = [primary, secondary];
+    let scrcpy_on_secondary = WindowBounds::new(-1200, 120, 420, 820);
+    let chosen = select_work_area_for_bounds(&areas, Some(scrcpy_on_secondary));
+    assert_eq!(chosen, secondary);
+
+    let scrcpy_on_primary = WindowBounds::new(300, 120, 420, 820);
+    assert_eq!(
+        select_work_area_for_bounds(&areas, Some(scrcpy_on_primary)),
+        primary
+    );
+
+    // 2. Tiny monitors (200x200 and 20x20) preserve aspect ratio & stay strictly inside work_area
+    let serials = vec![
+        "d1".to_string(),
+        "d2".to_string(),
+        "d3".to_string(),
+        "d4".to_string(),
+    ];
+    let mut aspects = HashMap::new();
+    aspects.insert("d1".to_string(), (9, 16));
+    aspects.insert("d2".to_string(), (9, 16));
+    aspects.insert("d3".to_string(), (9, 16));
+    aspects.insert("d4".to_string(), (9, 16));
+
+    for work in [
+        WindowBounds::new(0, 0, 200, 200),
+        WindowBounds::new(0, 0, 20, 20),
+    ] {
+        let grid = compute_auto_grid(&serials, 2, 2, work, &aspects);
+        assert_eq!(grid.len(), 4);
+        for b in grid.values() {
+            assert!(b.width >= 1 && b.height >= 1);
+            assert!(b.x >= work.x);
+            assert!(b.y >= work.y);
+            assert!(b.x + (b.width as i32) <= work.right());
+            assert!(b.y + (b.height as i32) <= work.bottom());
+            let ratio = b.width as f32 / b.height as f32;
+            assert!(
+                (ratio - (9.0 / 16.0)).abs() < 0.15,
+                "aspect distorted on tiny monitor {:?}: {b:?} ratio={ratio}",
+                work
+            );
+        }
+    }
 }
 
 #[test]

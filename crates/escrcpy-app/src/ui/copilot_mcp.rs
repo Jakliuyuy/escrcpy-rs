@@ -263,14 +263,14 @@ fn view_chat_panel<'a>(state: &'a AppState, p: ApplePalette) -> Element<'a, Mess
         ));
     } else {
         for item in &state.copilot_messages {
-            let accent_col = if item.is_error {
-                p.red
+            let (accent_col, badge_fg) = if item.is_error {
+                (p.red, p.on_red)
             } else if item.role == "user" {
-                p.accent
+                (p.accent, p.on_accent)
             } else if item.role == "tool" {
-                p.indigo
+                (p.indigo, Color::WHITE)
             } else {
-                p.green
+                (p.green, Color::WHITE)
             };
             chat_col = chat_col.push(ui::inset_card(
                 p,
@@ -278,7 +278,7 @@ fn view_chat_panel<'a>(state: &'a AppState, p: ApplePalette) -> Element<'a, Mess
                     row![
                         ui::status_pill(
                             accent_col,
-                            Color::WHITE,
+                            badge_fg,
                             if item.role == "tool" { "⚙" } else { "●" },
                             &item.title,
                         ),

@@ -68,18 +68,28 @@ pub fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     if let Some(toast) = &state.toast {
         let bg = if toast.is_error { p.red } else { p.card_surface };
         let fg = if toast.is_error {
-            Color::WHITE
+            p.on_red
         } else {
             p.label
+        };
+        let close_btn: Element<'a, Message> = if toast.is_error {
+            button(text("×").font(FONT_BOLD).size(13).color(fg))
+                .padding(Padding::from([2, 8]))
+                .style(theme::btn_destructive(p))
+                .on_press(Message::ClearToast)
+                .into()
+        } else {
+            button(text("×").font(FONT_BOLD).size(13).color(fg))
+                .padding(Padding::from([2, 8]))
+                .style(theme::btn_secondary(p))
+                .on_press(Message::ClearToast)
+                .into()
         };
         let banner = container(
             container(
                 row![
                     text(&toast.text).font(FONT_MEDIUM).size(12).color(fg),
-                    button(text("×").font(FONT_BOLD).size(13).color(fg))
-                        .padding(Padding::from([2, 8]))
-                        .style(theme::btn_secondary(p))
-                        .on_press(Message::ClearToast),
+                    close_btn,
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
@@ -329,7 +339,7 @@ fn view_embedded_dock<'a>(
                             text(state.t("devices.stop_mirror"))
                                 .font(FONT_SEMIBOLD)
                                 .size(11)
-                                .color(Color::WHITE),
+                                .color(p.on_red),
                         )
                         .padding(Padding::from([4, 10]))
                         .style(theme::btn_destructive(p))
@@ -379,7 +389,7 @@ fn view_close_prompt<'a>(state: &'a AppState, p: ApplePalette) -> Element<'a, Me
                     text("Quit")
                         .font(FONT_SEMIBOLD)
                         .size(12)
-                        .color(Color::WHITE),
+                        .color(p.on_red),
                 )
                 .padding(Padding::from([7, 14]))
                 .style(theme::btn_destructive(p))

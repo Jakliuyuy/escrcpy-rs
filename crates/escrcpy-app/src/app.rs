@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::layout_math::{
     add_macro_node, add_swipe_node, add_tap_node, clamp_window_bounds, compute_auto_grid,
     default_keymap_profile, iced_key_to_android_keycode, iced_key_to_vk, move_keymap_node,
-    vk_display_name,
+    select_work_area_for_bounds, vk_display_name,
 };
 use crate::state::{
     ActiveMirror, AppState, CommonPatch, CopilotUiItem, DeviceSubView, FloatingBarState,
@@ -80,6 +80,24 @@ pub fn boot() -> (AppState, Task<Message>) {
 
     if state.store.config.common.mcp_http_enabled {
         tasks.push(Task::done(Message::ToggleMcpHttpServer(true)));
+    }
+
+    if state.store.config.common.auto_connect && !state.store.config.wireless_history.is_empty() {
+        let adb = Arc::clone(&state.adb);
+        let history = state.store.config.wireless_history.clone();
+        tasks.push(Task::perform(
+            async move {
+                let mut connected = Vec::new();
+                for addr in history {
+                    let trimmed = addr.trim();
+                    if !trimmed.is_empty() && adb.connect(trimmed).await.is_ok() {
+                        connected.push(trimmed.to_string());
+                    }
+                }
+                connected
+            },
+            Message::AutoConnectFinished,
+        ));
     }
 
     (state, Task::batch(tasks))
@@ -481,6 +499,17 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             );
             state.devices = list.clone();
 
+            // Clear disconnected/offline serials so re-plugging can auto-mirror again,
+            // while keeping still-connected serials so manual Stop Mirror isn't reopened.
+            let online_set: std::collections::HashSet<&str> = list
+                .iter()
+                .filter(|d| d.state == DeviceState::Device)
+                .map(|d| d.serial.as_str())
+                .collect();
+            state
+                .auto_mirrored_serials
+                .retain(|s| online_set.contains(s.as_str()));
+
             if state.active_device_serial.is_none()
                 || !list
                     .iter()
@@ -490,15 +519,30 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
 
             let mut tasks = Vec::new();
+            let auto_mirror = state.store.config.common.auto_mirror;
+            let embedded = state.store.config.common.embedded_mirror;
+
             for dev in &list {
-                if dev.state == DeviceState::Device && !state.device_details.contains_key(&dev.serial) {
-                    let adb = Arc::clone(&state.adb);
-                    let serial = dev.serial.clone();
-                    let s_ret = serial.clone();
-                    tasks.push(Task::perform(
-                        async move { adb.device_details(&serial).await.map_err(|e| e.to_string()) },
-                        move |res| Message::DeviceDetailsLoaded(s_ret, res),
-                    ));
+                if dev.state == DeviceState::Device {
+                    if !state.device_details.contains_key(&dev.serial) {
+                        let adb = Arc::clone(&state.adb);
+                        let serial = dev.serial.clone();
+                        let s_ret = serial.clone();
+                        tasks.push(Task::perform(
+                            async move { adb.device_details(&serial).await.map_err(|e| e.to_string()) },
+                            move |res| Message::DeviceDetailsLoaded(s_ret, res),
+                        ));
+                    }
+                    if auto_mirror
+                        && !state.auto_mirrored_serials.contains(&dev.serial)
+                        && !state.active_mirrors.contains_key(&dev.serial)
+                    {
+                        state.auto_mirrored_serials.insert(dev.serial.clone());
+                        tasks.push(Task::done(Message::StartMirror {
+                            serial: dev.serial.clone(),
+                            embedded,
+                        }));
+                    }
                 }
             }
             Task::batch(tasks)
@@ -572,6 +616,16 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Err(e) => state.set_toast(format!("Wi-Fi connect failed: {e}"), true),
             }
             Task::done(Message::RefreshDevices)
+        }
+        Message::AutoConnectFinished(connected) => {
+            if !connected.is_empty() {
+                state.set_toast(
+                    format!("Auto-connected {} wireless device(s)", connected.len()),
+                    false,
+                );
+                return Task::done(Message::RefreshDevices);
+            }
+            Task::none()
         }
         Message::DisconnectWifi(serial) => {
             let adb = Arc::clone(&state.adb);
@@ -1305,6 +1359,90 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::SelectAllApps(checked) => {
+            if checked {
+                let filter = state.apps_search.trim().to_ascii_lowercase();
+                for app in &state.apps_list {
+                    if filter.is_empty() || app.package_name.to_ascii_lowercase().contains(&filter) {
+                        state.apps_selected.insert(app.package_name.clone());
+                    }
+                }
+            } else {
+                state.apps_selected.clear();
+            }
+            Task::none()
+        }
+        Message::BatchUninstallApps(serial) => {
+            let pkgs: Vec<String> = state.apps_selected.iter().cloned().collect();
+            if pkgs.is_empty() {
+                return Task::none();
+            }
+            state.apps_selected.clear();
+            let adb = Arc::clone(&state.adb);
+            let s_ret = serial.clone();
+            let s_refresh = serial.clone();
+            Task::perform(
+                async move {
+                    let mut ok = 0usize;
+                    let mut err = 0usize;
+                    for pkg in pkgs {
+                        match adb.uninstall_package(&serial, &pkg).await {
+                            Ok(()) => ok += 1,
+                            Err(_) => err += 1,
+                        }
+                    }
+                    format!("Batch uninstall: {ok} succeeded, {err} failed")
+                },
+                move |msg| Message::ApkOpFinished(format!("{s_ret}: {msg}")),
+            )
+            .chain(Task::done(Message::RefreshApps(s_refresh)))
+        }
+        Message::BatchForceStopApps(serial) => {
+            let pkgs: Vec<String> = state.apps_selected.iter().cloned().collect();
+            if pkgs.is_empty() {
+                return Task::none();
+            }
+            let adb = Arc::clone(&state.adb);
+            let s_ret = serial.clone();
+            Task::perform(
+                async move {
+                    let mut ok = 0usize;
+                    let mut err = 0usize;
+                    for pkg in pkgs {
+                        match adb.force_stop_package(&serial, &pkg).await {
+                            Ok(()) => ok += 1,
+                            Err(_) => err += 1,
+                        }
+                    }
+                    format!("{s_ret}: Force-stopped {ok} app(s), {err} failed")
+                },
+                Message::ApkOpFinished,
+            )
+        }
+        Message::BatchExtractApks(serial) => {
+            let pkgs: Vec<String> = state.apps_selected.iter().cloned().collect();
+            if pkgs.is_empty() {
+                return Task::none();
+            }
+            let dest_dir = PathBuf::from(state.apk_extract_dir.trim());
+            let adb = Arc::clone(&state.adb);
+            let s_ret = serial.clone();
+            Task::perform(
+                async move {
+                    let mut ok = 0usize;
+                    let mut err = 0usize;
+                    for pkg in pkgs {
+                        let dest = dest_dir.join(format!("{pkg}.apk"));
+                        match adb.extract_apk(&serial, &pkg, &dest).await {
+                            Ok(()) => ok += 1,
+                            Err(_) => err += 1,
+                        }
+                    }
+                    format!("{s_ret}: Extracted {ok} APK(s), {err} failed")
+                },
+                Message::ApkOpFinished,
+            )
+        }
         Message::ApkInstallPathChanged(v) => {
             state.apk_install_path = v;
             Task::none()
@@ -1779,14 +1917,46 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 cancel: cancel.clone(),
             });
             let adb = Arc::clone(&state.adb);
-            Task::perform(
-                async move {
-                    adb.sync_push(&serial, &local, &remote, 0o100644, None, cancel)
-                        .await
-                        .map(|n| format!("Uploaded {n} bytes to {remote}"))
-                        .map_err(|e| e.to_string())
-                },
-                Message::FilesTransferFinished,
+            Task::run(
+                iced::stream::channel(32, async move |mut output| {
+                    use iced::futures::SinkExt;
+                    let (prog_tx, mut prog_rx) = mpsc::channel(32);
+                    let remote_done = remote.clone();
+                    let push_fut =
+                        adb.sync_push(&serial, &local, &remote, 0o100644, Some(prog_tx), cancel);
+                    tokio::pin!(push_fut);
+                    let mut done_res = None;
+                    loop {
+                        tokio::select! {
+                            maybe_pr = prog_rx.recv() => {
+                                match maybe_pr {
+                                    Some(pr) => {
+                                        let _ = output.send(Message::FilesTransferProgress(pr)).await;
+                                    }
+                                    None => {
+                                        if done_res.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            res = &mut push_fut, if done_res.is_none() => {
+                                done_res = Some(res);
+                                // Drain any buffered progress updates then finish
+                                while let Ok(pr) = prog_rx.try_recv() {
+                                    let _ = output.send(Message::FilesTransferProgress(pr)).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let final_res = done_res
+                        .unwrap_or(Ok(0))
+                        .map(|n| format!("Uploaded {n} bytes to {remote_done}"))
+                        .map_err(|e| e.to_string());
+                    let _ = output.send(Message::FilesTransferFinished(final_res)).await;
+                }),
+                |msg| msg,
             )
         }
         Message::FilesDownload(remote_path) => {
@@ -1802,14 +1972,45 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 cancel: cancel.clone(),
             });
             let adb = Arc::clone(&state.adb);
-            Task::perform(
-                async move {
-                    adb.sync_pull(&serial, &remote_path, &local, None, cancel)
-                        .await
-                        .map(|n| format!("Downloaded {n} bytes to {}", local.display()))
-                        .map_err(|e| e.to_string())
-                },
-                Message::FilesTransferFinished,
+            Task::run(
+                iced::stream::channel(32, async move |mut output| {
+                    use iced::futures::SinkExt;
+                    let (prog_tx, mut prog_rx) = mpsc::channel(32);
+                    let local_done = local.clone();
+                    let pull_fut =
+                        adb.sync_pull(&serial, &remote_path, &local, Some(prog_tx), cancel);
+                    tokio::pin!(pull_fut);
+                    let mut done_res = None;
+                    loop {
+                        tokio::select! {
+                            maybe_pr = prog_rx.recv() => {
+                                match maybe_pr {
+                                    Some(pr) => {
+                                        let _ = output.send(Message::FilesTransferProgress(pr)).await;
+                                    }
+                                    None => {
+                                        if done_res.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            res = &mut pull_fut, if done_res.is_none() => {
+                                done_res = Some(res);
+                                while let Ok(pr) = prog_rx.try_recv() {
+                                    let _ = output.send(Message::FilesTransferProgress(pr)).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let final_res = done_res
+                        .unwrap_or(Ok(0))
+                        .map(|n| format!("Downloaded {n} bytes to {}", local_done.display()))
+                        .map_err(|e| e.to_string());
+                    let _ = output.send(Message::FilesTransferFinished(final_res)).await;
+                }),
+                |msg| msg,
             )
         }
         Message::FilesTransferProgress(pr) => {
@@ -2070,6 +2271,10 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::GnirehtetToggleFix(v) => {
             let _ = state.store.update_and_save(|cfg| cfg.common.gnirehtet_fix = v);
+            Task::none()
+        }
+        Message::GnirehtetClearLogs => {
+            state.gnirehtet_logs.clear();
             Task::none()
         }
 
@@ -2693,14 +2898,32 @@ fn handle_tick(state: &mut AppState, now: Instant) -> Task<Message> {
         tasks.push(Task::done(Message::CopilotConfirmPrompt(pending)));
     }
 
-    // EdgeAutoHideController ticks for floating control bars
-    let work_area = state
-        .platform
-        .work_areas()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| WindowBounds::new(0, 0, 1920, 1080));
+    // Drain Gnirehtet broadcast logs (bounded to 300 lines)
+    if let Some(rx) = state.gnirehtet_log_rx.as_mut() {
+        loop {
+            match rx.try_recv() {
+                Ok(line) => {
+                    state.gnirehtet_logs.push(line);
+                    if state.gnirehtet_logs.len() > 300 {
+                        let excess = state.gnirehtet_logs.len() - 300;
+                        state.gnirehtet_logs.drain(0..excess);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    // EdgeAutoHideController ticks for floating control bars (multi-monitor aware)
+    let work_areas = state.platform.work_areas();
     for bar in state.floating_bars.values_mut() {
+        let target_bounds = state
+            .active_mirrors
+            .get(&bar.serial)
+            .and_then(|m| m.last_bounds)
+            .or(Some(bar.docked_bounds));
+        let work_area = select_work_area_for_bounds(&work_areas, target_bounds);
         let next = bar.auto_hide.compute_bounds(bar.docked_bounds, work_area, now);
         if bar.last_applied_bounds != Some(next) {
             bar.last_applied_bounds = Some(next);
@@ -2759,16 +2982,12 @@ fn handle_tick(state: &mut AppState, now: Instant) -> Task<Message> {
 
 fn handle_platform_window_events(state: &mut AppState, events: Vec<WindowEvent>) -> Task<Message> {
     let mut tasks = Vec::new();
-    let work_area = state
-        .platform
-        .work_areas()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| WindowBounds::new(0, 0, 1920, 1080));
+    let work_areas = state.platform.work_areas();
 
     for ev in events {
         match ev {
             WindowEvent::MovedOrResized { pid, bounds, dpi } => {
+                let work_area = select_work_area_for_bounds(&work_areas, Some(bounds));
                 let Some(serial) = state
                     .active_mirrors
                     .values()

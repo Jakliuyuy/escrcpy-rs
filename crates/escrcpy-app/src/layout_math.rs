@@ -5,6 +5,41 @@ use escrcpy_platform::WindowBounds;
 use escrcpy_scrcpy::{KeymapNode, KeymapProfile, MacroOp};
 use iced::Color;
 
+/// Selects the monitor work area containing `target`'s center (or with maximum overlap),
+/// falling back to `work_areas[0]` or a `1920x1080` default.
+pub fn select_work_area_for_bounds(
+    work_areas: &[WindowBounds],
+    target: Option<WindowBounds>,
+) -> WindowBounds {
+    let fallback = work_areas
+        .first()
+        .copied()
+        .unwrap_or_else(|| WindowBounds::new(0, 0, 1920, 1080));
+    let Some(t) = target else {
+        return fallback;
+    };
+    let (cx, cy) = t.center();
+    if let Some(&wa) = work_areas.iter().find(|wa| wa.contains_point(cx, cy)) {
+        return wa;
+    }
+    work_areas
+        .iter()
+        .copied()
+        .max_by_key(|wa| intersection_area(*wa, t))
+        .filter(|wa| intersection_area(*wa, t) > 0)
+        .unwrap_or(fallback)
+}
+
+fn intersection_area(a: WindowBounds, b: WindowBounds) -> u64 {
+    let ix1 = a.x.max(b.x);
+    let iy1 = a.y.max(b.y);
+    let ix2 = a.right().min(b.right());
+    let iy2 = a.bottom().min(b.bottom());
+    let iw = (ix2 - ix1).max(0) as u64;
+    let ih = (iy2 - iy1).max(0) as u64;
+    iw * ih
+}
+
 /// Computes an aspect-ratio-preserving auto-grid layout for `serials` within `work_area`.
 pub fn compute_auto_grid(
     serials: &[String],
@@ -14,7 +49,7 @@ pub fn compute_auto_grid(
     device_aspects: &HashMap<String, (u32, u32)>,
 ) -> HashMap<String, SavedWindowBounds> {
     let mut out = HashMap::new();
-    if serials.is_empty() {
+    if serials.is_empty() || work_area.width == 0 || work_area.height == 0 {
         return out;
     }
 
@@ -22,17 +57,26 @@ pub fn compute_auto_grid(
     let needed_rows = (serials.len() as u32).div_ceil(cols);
     let rows = rows.max(needed_rows).max(1);
 
-    let pad: u32 = 12;
-    let usable_w = work_area.width.saturating_sub(pad * (cols + 1)).max(cols);
-    let usable_h = work_area.height.saturating_sub(pad * (rows + 1)).max(rows);
-    let cell_w = usable_w / cols;
-    let cell_h = usable_h / rows;
+    let pad_x: u32 = if work_area.width >= cols * 48 + 24 {
+        12
+    } else {
+        0
+    };
+    let pad_y: u32 = if work_area.height >= rows * 48 + 24 {
+        12
+    } else {
+        0
+    };
+    let usable_w = work_area.width.saturating_sub(pad_x * (cols + 1)).max(1);
+    let usable_h = work_area.height.saturating_sub(pad_y * (rows + 1)).max(1);
+    let cell_w = (usable_w / cols).max(1).min(work_area.width);
+    let cell_h = (usable_h / rows).max(1).min(work_area.height);
 
     for (idx, serial) in serials.iter().enumerate() {
         let col = (idx as u32) % cols;
         let row = (idx as u32) / cols;
-        let cell_x = work_area.x + (pad + col * (cell_w + pad)) as i32;
-        let cell_y = work_area.y + (pad + row * (cell_h + pad)) as i32;
+        let cell_x = work_area.x + (pad_x + col * (cell_w + pad_x)) as i32;
+        let cell_y = work_area.y + (pad_y + row * (cell_h + pad_y)) as i32;
 
         let (dev_w, dev_h) = device_aspects
             .get(serial)
@@ -41,18 +85,20 @@ pub fn compute_auto_grid(
             .unwrap_or((9, 16));
         let aspect = dev_w as f32 / dev_h as f32;
 
-        // Fit inside (cell_w, cell_h) preserving aspect ratio
+        // Fit inside (cell_w, cell_h) preserving aspect ratio without tiny-monitor distortion
         let mut w = cell_w as f32;
         let mut h = w / aspect;
         if h > cell_h as f32 {
             h = cell_h as f32;
             w = h * aspect;
         }
-        let wi = (w.round() as u32).clamp(120.min(cell_w), cell_w);
-        let hi = (h.round() as u32).clamp(160.min(cell_h), cell_h);
+        let wi = (w.round() as u32).clamp(1, cell_w);
+        let hi = (h.round() as u32).clamp(1, cell_h);
 
-        let x = cell_x + ((cell_w.saturating_sub(wi)) / 2) as i32;
-        let y = cell_y + ((cell_h.saturating_sub(hi)) / 2) as i32;
+        let max_x = work_area.right().saturating_sub(wi as i32).max(work_area.x);
+        let max_y = work_area.bottom().saturating_sub(hi as i32).max(work_area.y);
+        let x = (cell_x + ((cell_w.saturating_sub(wi)) / 2) as i32).clamp(work_area.x, max_x);
+        let y = (cell_y + ((cell_h.saturating_sub(hi)) / 2) as i32).clamp(work_area.y, max_y);
 
         out.insert(
             serial.clone(),
@@ -69,7 +115,9 @@ pub fn compute_auto_grid(
 }
 
 pub fn clamp_window_bounds(bounds: SavedWindowBounds, work_area: WindowBounds) -> SavedWindowBounds {
-    let wb = WindowBounds::new(bounds.x, bounds.y, bounds.width.max(120), bounds.height.max(160))
+    let min_w = 120.min(work_area.width.max(1));
+    let min_h = 160.min(work_area.height.max(1));
+    let wb = WindowBounds::new(bounds.x, bounds.y, bounds.width.max(min_w), bounds.height.max(min_h))
         .clamp_to_work_area(work_area);
     SavedWindowBounds {
         x: wb.x,

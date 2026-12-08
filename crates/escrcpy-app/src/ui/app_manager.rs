@@ -86,6 +86,60 @@ pub fn view<'a>(state: &'a AppState, p: ApplePalette, serial: &str) -> Element<'
     );
 
     let filter = state.apps_search.trim().to_ascii_lowercase();
+    let visible_pkgs: Vec<String> = state
+        .apps_list
+        .iter()
+        .filter(|app| filter.is_empty() || app.package_name.to_ascii_lowercase().contains(&filter))
+        .map(|app| app.package_name.clone())
+        .collect();
+    let all_selected = !visible_pkgs.is_empty()
+        && visible_pkgs
+            .iter()
+            .all(|pkg| state.apps_selected.contains(pkg));
+    let selected_count = state.apps_selected.len();
+    let has_selection = selected_count > 0;
+
+    let batch_bar = ui::card(
+        p,
+        row![
+            checkbox(all_selected)
+                .label(format!("Select All ({selected_count} selected)"))
+                .on_toggle(Message::SelectAllApps)
+                .size(16)
+                .text_size(12),
+            iced::widget::space::horizontal(),
+            ui::secondary_btn(
+                p,
+                format!("Extract APKs ({selected_count})"),
+                if has_selection {
+                    Some(Message::BatchExtractApks(serial_owned.clone()))
+                } else {
+                    None
+                },
+            ),
+            ui::secondary_btn(
+                p,
+                format!("Force Stop Selected ({selected_count})"),
+                if has_selection {
+                    Some(Message::BatchForceStopApps(serial_owned.clone()))
+                } else {
+                    None
+                },
+            ),
+            ui::destructive_btn(
+                p,
+                format!("Uninstall Selected ({selected_count})"),
+                if has_selection {
+                    Some(Message::BatchUninstallApps(serial_owned.clone()))
+                } else {
+                    None
+                },
+            ),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    );
+
     let mut rows_col = column![].spacing(6);
     let mut shown = 0usize;
     for app in &state.apps_list {
@@ -172,6 +226,7 @@ pub fn view<'a>(state: &'a AppState, p: ApplePalette, serial: &str) -> Element<'
 
     column![
         header_card,
+        batch_bar,
         scrollable(rows_col.padding(Padding {
             top: 0.0,
             right: 4.0,

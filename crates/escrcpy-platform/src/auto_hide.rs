@@ -87,10 +87,17 @@ impl EdgeAutoHideController {
     }
 
     pub fn set_enabled(&mut self, enabled: bool, now: Instant) {
+        if self.enabled == enabled {
+            return;
+        }
         self.enabled = enabled;
         if !enabled {
             self.edge = DockEdge::None;
+            self.hover_since = None;
+            self.leave_since = None;
             self.transition_to(AutoHideState::Visible, 0.0, now);
+        } else if !self.pinned && self.edge != DockEdge::None && !self.pointer_inside {
+            self.leave_since = Some(now);
         }
     }
 
@@ -99,9 +106,16 @@ impl EdgeAutoHideController {
     }
 
     pub fn set_pinned(&mut self, pinned: bool, now: Instant) {
+        if self.pinned == pinned {
+            return;
+        }
         self.pinned = pinned;
         if pinned {
+            self.hover_since = None;
+            self.leave_since = None;
             self.transition_to(AutoHideState::Visible, 0.0, now);
+        } else if self.enabled && self.edge != DockEdge::None && !self.pointer_inside {
+            self.leave_since = Some(now);
         }
     }
 

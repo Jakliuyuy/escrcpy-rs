@@ -322,6 +322,55 @@ mod tests {
         assert_eq!(pinned_bounds, docked);
     }
 
+    #[test]
+    fn edge_auto_hide_unpin_while_pointer_outside_resumes_auto_hide() {
+        let work = WindowBounds::new(0, 0, 1920, 1040);
+        let docked = WindowBounds::new(0, 200, 60, 400);
+        let t0 = Instant::now();
+
+        let mut ctrl = EdgeAutoHideController::new(AutoHideConfig {
+            leave_cooldown: Duration::from_millis(300),
+            slide_duration: Duration::from_millis(200),
+            reduce_motion: false,
+            ..Default::default()
+        });
+        ctrl.update_dock_from_bounds(docked, work, t0);
+
+        // Pin -> tick clears leave_since while pointer is outside
+        let t1 = t0 + Duration::from_millis(50);
+        ctrl.set_pinned(true, t1);
+        assert_eq!(ctrl.tick(t1 + Duration::from_millis(500)), AutoHideState::Visible);
+
+        // Unpin while !pointer_inside -> schedules leave_since and hides after leave_cooldown
+        let t2 = t1 + Duration::from_millis(600);
+        ctrl.set_pinned(false, t2);
+        assert_eq!(
+            ctrl.tick(t2 + Duration::from_millis(299)),
+            AutoHideState::Visible
+        );
+        assert_eq!(
+            ctrl.tick(t2 + Duration::from_millis(300)),
+            AutoHideState::Hidden
+        );
+
+        let hidden = ctrl.compute_bounds(docked, work, t2 + Duration::from_millis(500));
+        assert_eq!(hidden.x, -58);
+
+        // Also verify reduce_motion unpin snaps to Hidden immediately once cooldown elapses
+        let mut rm_ctrl = EdgeAutoHideController::new(AutoHideConfig {
+            leave_cooldown: Duration::from_millis(100),
+            reduce_motion: true,
+            ..Default::default()
+        });
+        rm_ctrl.update_dock_from_bounds(docked, work, t0);
+        rm_ctrl.set_pinned(true, t1);
+        assert_eq!(rm_ctrl.tick(t1 + Duration::from_millis(200)), AutoHideState::Visible);
+        rm_ctrl.set_pinned(false, t2);
+        let rm_hidden = rm_ctrl.compute_bounds(docked, work, t2 + Duration::from_millis(100));
+        assert_eq!(rm_ctrl.state(), AutoHideState::Hidden);
+        assert_eq!(rm_hidden.x, -58);
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn desktop_shortcut_generation_on_unix() {
