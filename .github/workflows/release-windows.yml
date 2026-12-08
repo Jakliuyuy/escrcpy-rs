@@ -1,0 +1,183 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build, Test & Package (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch and SHA-256 verify bundled runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-runtime.ps1
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-runtime.ps1 -VerifyOnly -RequirePresent
+
+      - name: Run workspace unit & protocol tests
+        run: cargo test --workspace
+
+      - name: Build Windows x64 release binary
+        run: cargo build --release --bin escrcpy-rs
+
+      - name: Ensure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisDefault = "C:\Program Files (x86)\NSIS"
+            if (-not (Test-Path (Join-Path $nsisDefault "makensis.exe"))) {
+              choco install nsis -y
+            }
+            if (Test-Path (Join-Path $nsisDefault "makensis.exe")) {
+              $nsisDefault | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:Path = "$nsisDefault;$env:Path"
+            }
+          }
+          makensis /VERSION
+
+      - name: Build NSIS installer, portable zip, and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $exePath = "target\release\escrcpy-rs.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Missing release binary: $exePath"
+          }
+
+          # Guarantee .portable does not exist in repo root or runtime before NSIS packaging
+          if (Test-Path ".portable") { Remove-Item -Force ".portable" }
+          Get-ChildItem -Path "runtime" -Filter ".portable" -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $refName = "${{ github.ref_name }}"
+          if ("${{ github.ref_type }}" -eq "tag" -and $refName.StartsWith("v")) {
+            $version = $refName.Substring(1)
+          } else {
+            $version = "0.1.0"
+          }
+
+          Write-Host "Packaging escrcpy-rs version $version ..."
+
+          # 1. Build NSIS installer (escrcpy-rs-setup-x64.exe)
+          makensis /DVERSION="$version" resources\windows\installer.nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          $installerPath = "dist\escrcpy-rs-setup-x64.exe"
+          if (-not (Test-Path $installerPath) -or (Get-Item $installerPath).Length -le 0) {
+            throw "Installer missing or empty: $installerPath"
+          }
+
+          # 2. Stage portable payload and build escrcpy-rs-portable-x64.zip
+          $stage = "dist\portable-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\runtime\scrcpy" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\runtime\gnirehtet" | Out-Null
+
+          Copy-Item $exePath "$stage\escrcpy-rs.exe" -Force
+          Copy-Item "LICENSE" "$stage\LICENSE.txt" -Force
+          Copy-Item "runtime\scrcpy\*" "$stage\runtime\scrcpy\" -Recurse -Force
+          Copy-Item "runtime\gnirehtet\*" "$stage\runtime\gnirehtet\" -Recurse -Force
+          New-Item -ItemType File -Force -Path "$stage\.portable" | Out-Null
+
+          $portableZip = (Join-Path (Resolve-Path "dist").Path "escrcpy-rs-portable-x64.zip")
+          if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
+
+          Push-Location $stage
+          try {
+            $items = Get-ChildItem -Force | Select-Object -ExpandProperty Name
+            Compress-Archive -Path $items -DestinationPath $portableZip -CompressionLevel Optimal
+          } finally {
+            Pop-Location
+          }
+
+          if (-not (Test-Path $portableZip) -or (Get-Item $portableZip).Length -le 0) {
+            throw "Portable archive missing or empty: $portableZip"
+          }
+
+          # Verify portable zip contents (.portable + binary + runtimes, no .cache)
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($portableZip)
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\','/' }
+            foreach ($req in @(
+              "escrcpy-rs.exe",
+              ".portable",
+              "runtime/scrcpy/scrcpy.exe",
+              "runtime/scrcpy/scrcpy-server",
+              "runtime/scrcpy/adb.exe",
+              "runtime/gnirehtet/gnirehtet.exe",
+              "runtime/gnirehtet/gnirehtet.apk"
+            )) {
+              if ($entries -notcontains $req) {
+                throw "Portable zip missing required entry: $req"
+              }
+            }
+            if ($entries | Where-Object { $_ -match '\.cache/' }) {
+              throw "Portable zip unexpectedly contains .cache entries"
+            }
+            Write-Host "[OK] Portable zip verified ($($entries.Count) entries)"
+          } finally {
+            $zip.Dispose()
+          }
+
+          # 3. Generate SHA256SUMS.txt covering both release artifacts
+          $artifacts = @(
+            "escrcpy-rs-setup-x64.exe",
+            "escrcpy-rs-portable-x64.zip"
+          )
+          $sumLines = foreach ($name in $artifacts) {
+            $hash = (Get-FileHash -Path (Join-Path "dist" $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $sumsPath = Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($sumsPath, $sumLines, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content $sumsPath
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: escrcpy-rs-windows-x64
+          path: |
+            dist/escrcpy-rs-setup-x64.exe
+            dist/escrcpy-rs-portable-x64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: |
+            dist/escrcpy-rs-setup-x64.exe
+            dist/escrcpy-rs-portable-x64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

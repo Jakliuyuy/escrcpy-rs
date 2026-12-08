@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/escrcpy-config",
+    "crates/escrcpy-adb",
+    "crates/escrcpy-scrcpy",
+    "crates/escrcpy-platform",
+    "crates/escrcpy-automation",
+    "crates/escrcpy-mcp",
+    "crates/escrcpy-app",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+escrcpy-config = { path = "crates/escrcpy-config" }
+escrcpy-adb = { path = "crates/escrcpy-adb" }
+escrcpy-scrcpy = { path = "crates/escrcpy-scrcpy" }
+escrcpy-platform = { path = "crates/escrcpy-platform" }
+escrcpy-automation = { path = "crates/escrcpy-automation" }
+escrcpy-mcp = { path = "crates/escrcpy-mcp" }
+
+# Async & core
+tokio = { version = "1.44", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+futures = "0.3"
+bytes = "1.10"
+bytemuck = { version = "1.25", features = ["derive"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.9"
+uuid = { version = "1.16", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6.0"
+
+# GUI & Shaders (matches iced 0.14.0 -> wgpu 27 / naga 27)
+iced = { version = "0.14.0", features = ["wgpu", "tokio", "image", "svg", "canvas", "qr_code", "markdown", "advanced"] }
+naga = { version = "27.0", features = ["wgsl-in"] }
+
+# ADB, mDNS, QR, Clipboard
+mdns-sd = "0.22"
+qrcode = "0.15"
+arboard = { version = "3.7", default-features = false }
+
+# Automation
+quick-xml = "0.42"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+cron = "0.17"
+
+# MCP & Copilot (reqwest 0.12 rustls-tls uses ring, NOT aws-lc-rs/nasm)
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2", "json", "stream"] }
+
+# Platform (Windows Win32 + tray + hotkeys; Linux uses pure-Rust ksni tray)
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+tray-icon = { version = "0.28", default-features = false }
+global-hotkey = "0.11"
+embed-resource = "3.0"

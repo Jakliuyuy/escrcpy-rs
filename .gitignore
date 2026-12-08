@@ -1,0 +1,28 @@
+# Build artifacts
+target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# External runtimes (fetched & SHA-256 verified via scripts/fetch-runtime.*)
+runtime/
+*.exe
+*.dll
+*.zip
+*.tar.gz
+
+# Portable mode & user data
+data/
+.portable
+
+# Release staging
+dist/
+SHA256SUMS.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,23 @@
+[package]
+name = "escrcpy-automation"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+cron.workspace = true
+escrcpy-adb.workspace = true
+escrcpy-config.workspace = true
+escrcpy-scrcpy.workspace = true
+image.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

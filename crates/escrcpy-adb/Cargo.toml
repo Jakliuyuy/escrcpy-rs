@@ -1,0 +1,21 @@
+[package]
+name = "escrcpy-adb"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+escrcpy-config.workspace = true
+hex.workspace = true
+image.workspace = true
+mdns-sd.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
